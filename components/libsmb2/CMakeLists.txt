@@ -1,6 +1,5 @@
 if(NOT CMAKE_BUILD_EARLY_EXPANSION)
   add_definitions(-DHAVE_CONFIG_H)
-  add_definitions("-D_U_=__attribute__((unused))")
   add_definitions(-DNEED_READV -DNEED_WRITEV -DNEED_GETLOGIN_R -DNEED_RANDOM -DNEED_SRANDOM)
 endif()
 
