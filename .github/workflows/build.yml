@@ -1,0 +1,22 @@
+name: Verify and build
+on: [push, pull_request, workflow_dispatch]
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: python -m pip install platformio -r tools/page_requirements.txt -r gallery/requirements.txt
+      - run: node tools/test_transport.js
+      - run: python tools/test_gallery_scale.py
+      - run: python tools/make_welcome_header.py && python tools/make_index_header.py
+      - run: pio run -e moink
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SummerInk-firmware
+          path: .pio/build/moink/firmware.bin

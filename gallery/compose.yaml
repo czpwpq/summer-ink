@@ -1,0 +1,22 @@
+services:
+  gallery:
+    build: .
+    image: summer-ink-calendar:1.16.0
+    restart: unless-stopped
+    user: "${PUID:-1026}:${PGID:-100}"
+    ports:
+      - "${BIND_IP:-127.0.0.1}:8844:8844"
+    environment:
+      GALLERY_ADMIN_PASSWORD: "${GALLERY_ADMIN_PASSWORD:?Set a unique admin password of at least 16 characters}"
+    volumes:
+      - ./data:/data
+      - ./photos:/photos
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 768m
+    pids_limit: 128

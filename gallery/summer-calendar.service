@@ -1,0 +1,14 @@
+[Unit]
+Description=Summer Ink Photo Calendar
+After=network.target
+[Service]
+User=www
+WorkingDirectory=/www/wwwroot/summer-calendar
+EnvironmentFile=/www/wwwroot/summer-calendar/.env
+ExecStart=/www/wwwroot/summer-calendar/.venv/bin/python server.py --host 127.0.0.1 --port 8844
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+[Install]
+WantedBy=multi-user.target

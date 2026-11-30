@@ -1,0 +1,14 @@
+.pio/
+.venv/
+__pycache__/
+*.pyc
+*.bin
+*.elf
+*.map
+*.log
+*.zip
+.env
+*.sqlite3
+gallery/data/
+gallery/photos/
+work/
