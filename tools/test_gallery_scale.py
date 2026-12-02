@@ -35,8 +35,8 @@ with tempfile.TemporaryDirectory() as t:
   g.invalidate_index();assert len(g.files(''))==5001
   try:call('/image?id=1',guest);raise AssertionError('Unauthenticated thumbnail was exposed')
   except urllib.error.HTTPError as e:assert e.code==401
-  issued=g.auth.mint('test','3C0D0D605590',0)
-  try:call('/api/photos',guest,headers={'Authorization':'Bearer '+issued['token'],'X-Device-ID':'3C0D0D605590'});raise AssertionError('Device gained manager-only scope')
+  issued=g.auth.mint('test','AABBCCDDEEFF',0)
+  try:call('/api/photos',guest,headers={'Authorization':'Bearer '+issued['token'],'X-Device-ID':'AABBCCDDEEFF'});raise AssertionError('Device gained manager-only scope')
   except urllib.error.HTTPError as e:assert e.code==401
   print('PASS 5,000-file pagination, last-page IDs, limit cap, single scan reuse, 320px thumbnail cache/invalidation, additions and private auth scopes')
  finally:srv.shutdown();srv.server_close()

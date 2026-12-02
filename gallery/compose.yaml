@@ -1,7 +1,7 @@
 services:
   gallery:
     build: .
-    image: summer-ink-calendar:1.16.0
+    image: summer-ink-calendar:1.18.1
     restart: unless-stopped
     user: "${PUID:-1026}:${PGID:-100}"
     ports:

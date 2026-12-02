@@ -1,6 +1,7 @@
 """Exercise the actual device streaming parser with valid/corrupt/truncated frames."""
 from pathlib import Path
 import importlib.util,tempfile,subprocess,sys,binascii
+from psa_host_support import options
 root=Path(__file__).resolve().parents[1]
 spec=importlib.util.spec_from_file_location('cloud_test',root/'tools/test_cloud_host.py');m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
 header=m.header.replace('static char graph_url[1024],large_json[5000];','static unsigned char test_frame[106000];static bool binary_response;static int binary_size=106000;static char graph_url[1024],large_json[5000];')
@@ -23,13 +24,16 @@ int main(void){cloud_start();strcpy(gallery.url,"http://test");binary_response=t
  r.body="{\"action\":\"configure\",\"url\":\"http://test\",\"enabled\":true,\"interval\":1}";r.content_len=strlen(r.body);assert(gallery_api(&r)==400);
 
  r.body="{\"action\":\"configure\",\"url\":\"http://test\",\"enabled\":false,\"interval\":3600,\"token\":\"xci_test.ABCDEFGHIJKLMNOPQRSTUVWXYZ123456\"}";r.content_len=strlen(r.body);assert(gallery_api(&r)==0&&gallery_token[0]);
- cJSON *state=gallery_state();assert(cJSON_IsTrue(cJSON_GetObjectItem(state,"token_set"))&&!cJSON_GetObjectItem(state,"token"));assert(!strcmp(cJSON_GetObjectItem(state,"device_id")->valuestring,"3C0D0D605590"));cJSON_Delete(state);
+ cJSON *state=gallery_state();assert(cJSON_IsTrue(cJSON_GetObjectItem(state,"token_set"))&&!cJSON_GetObjectItem(state,"token"));assert(!strcmp(cJSON_GetObjectItem(state,"device_id")->valuestring,"AABBCCDDEEFF"));cJSON_Delete(state);
  gallery_token[0]=0;mux=0;cloud_init();assert(!strcmp(gallery_token,"xci_test.ABCDEFGHIJKLMNOPQRSTUVWXYZ123456"));
- Http *client=calloc(1,sizeof(Http));gallery_headers(client);assert(!strcmp(client->authorization,"Bearer xci_test.ABCDEFGHIJKLMNOPQRSTUVWXYZ123456"));free(client);
+ Http *client=calloc(1,sizeof(Http));GalleryCrypto secure={0};gallery_crypto_headers(client,"http://test/api/catalog",gallery_token,&secure);assert(!secure.enabled&&!strcmp(client->authorization,"Bearer xci_test.ABCDEFGHIJKLMNOPQRSTUVWXYZ123456"));free(client);
  r.body="{\"action\":\"configure\",\"url\":\"http://other\",\"enabled\":false,\"interval\":3600}";r.content_len=strlen(r.body);assert(gallery_api(&r)==400);
  r.body="{\"action\":\"configure\",\"url\":\"http://other\",\"enabled\":false,\"interval\":3600,\"clear_token\":true}";r.content_len=strlen(r.body);assert(gallery_api(&r)==0&&!gallery_token[0]&&!saved_gallery_token[0]);
- binary_response=false;gallery.interval=300;gallery.random=true;job=7;worker(NULL);assert(gallery_calendar&&gallery.interval==86400&&!gallery.random&&gallery_http==200&&cJSON_GetArraySize(gallery_categories)==1);
+ binary_response=false;wifi_online=false;job=7;int net_before=net_count;
+ if(!setjmp(escape)){loops=1;worker(NULL);}assert(job==7&&net_count==net_before&&!working);wifi_online=true;loops=0;
+ gallery.interval=300;gallery.random=true;job=7;worker(NULL);assert(gallery_calendar&&gallery.interval==86400&&!gallery.random&&gallery_http==200&&cJSON_GetArraySize(gallery_categories)==1);
 
+ working=true;cJSON *compact=gallery_state();assert(!cJSON_GetObjectItem(compact,"categories"));cJSON_Delete(compact);working=false;
  gallery_multi=true;r.body="{\"action\":\"configure\",\"url\":\"http://other\",\"enabled\":false,\"interval\":3600,\"selected_categories\":\"1111111111111111,2222222222222222\"}";r.content_len=strlen(r.body);assert(gallery_api(&r)==0&&!strcmp(gallery_selected,"1111111111111111,2222222222222222"));
  gallery_selected[0]=0;mux=0;cloud_init();assert(!strcmp(gallery_selected,"1111111111111111,2222222222222222"));
  r.body="{\"action\":\"configure\",\"url\":\"http://other\",\"enabled\":false,\"interval\":3600,\"selected_categories\":\"../bad\"}";r.content_len=strlen(r.body);assert(gallery_api(&r)==400);
@@ -39,6 +43,7 @@ int main(void){cloud_start();strcpy(gallery.url,"http://test");binary_response=t
 '''.replace('CRC_HI',str(crc>>8)).replace('CRC_LO',str(crc&255))
 with tempfile.TemporaryDirectory() as folder:
     p=Path(folder);source=(root/'src/cloud.c').read_text(encoding='utf8');source=source[source.index('typedef struct {uint32_t version;'):]
+    inc,libs=options(p)
     (p/'test.c').write_text(header+'\n'+source+'\n'+main,encoding='utf8')
-    subprocess.run([sys.argv[1],'cc','-std=c11','-O1','-fno-sanitize=all','-I'+str(root/'src'),'-I'+str(root/'components/cjson'),str(p/'test.c'),str(root/'components/cjson/cJSON.c'),'-o',str(p/'test.exe')],check=True)
+    subprocess.run([sys.argv[1],'cc','-std=c11','-O1','-fno-sanitize=all',*inc,'-I'+str(root/'src'),'-I'+str(root/'components/cjson'),str(p/'test.c'),str(root/'components/cjson/cJSON.c'),*libs,'-o',str(p/'test.exe')],check=True)
     subprocess.run([str(p/'test.exe')],check=True)

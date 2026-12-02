@@ -1,1 +1,1 @@
-{"photo_calendar":true,"device_auth":true,"roots":[{"name":"全部照片","path":"/photos"}]}
+{"photo_calendar":true,"device_auth":true,"require_encryption":true,"roots":[{"name":"全部照片","path":"/photos"}]}

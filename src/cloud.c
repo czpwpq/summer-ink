@@ -39,7 +39,9 @@ static bool gallery_catalog_pending;
 static char gallery_catalog_message[160];
 static int gallery_save(void);
 static char gallery_token[129];
-static void gallery_headers(esp_http_client_handle_t h);
+#include "gallery_crypto.h"
+/* Single worker owns this workspace; keep large AAD off the TLS call stack. */
+static GalleryCrypto gallery_secure;
 static void gallery_identity(char id[13]){uint8_t mac[6];esp_read_mac(mac,ESP_MAC_WIFI_STA);snprintf(id,13,"%02X%02X%02X%02X%02X%02X",mac[0],mac[1],mac[2],mac[3],mac[4],mac[5]);}
 static SemaphoreHandle_t mux;
 static unsigned generation=1,hold=0;
@@ -47,6 +49,7 @@ static bool one_shot=false;
 static int theme_accent=2,theme_background=1;
 static int job=0;
 static bool running,working;
+static unsigned worker_stack_free;
 static void launch(void);
 static char network_error[120];
 static int last_http,last_tls,last_socket,last_tls_api;
@@ -80,7 +83,8 @@ static cJSON *https_json_once(const char *url,int *status){
     esp_http_client_config_t hc={.url=url,.timeout_ms=15000,.disable_auto_redirect=true,.cert_pem=catalog?gallery_roots_pem:meteo_roots_pem,.buffer_size=1024,.buffer_size_tx=1024,.alpn_protos=protocols};
     esp_http_client_handle_t h=esp_http_client_init(&hc);if(!h){lock();strlcpy(network_error,"HTTPS 初始化失败，内存不足",sizeof(network_error));unlock();netif_network_unlock();return NULL;}
     esp_http_client_set_header(h,"User-Agent","SummerInk/1.14.1");
-    if(catalog)gallery_headers(h);
+    GalleryCrypto *secure=&gallery_secure;
+    if(catalog&&!gallery_crypto_headers(h,url,gallery_token,secure)){esp_http_client_cleanup(h);netif_network_unlock();return NULL;}
     char *buf=NULL;int off=0,cap=2048;bool complete=false;
     esp_err_t opened=esp_http_client_open(h,0);
     if(opened==ESP_OK){
@@ -91,12 +95,14 @@ static cJSON *https_json_once(const char *url,int *status){
     }
     int tls=0,flags=0,sockerr=esp_http_client_get_errno(h);esp_err_t tls_api=esp_http_client_get_and_clear_last_tls_error(h,&tls,&flags);
     lock();last_http=*status;last_tls=tls;last_socket=sockerr;last_tls_api=tls_api;
-    if(opened!=ESP_OK)snprintf(network_error,sizeof(network_error),"连接失败 %d / TLS %04X / 底层 %d / 网络 %d",(int)opened,(unsigned)abs(tls),(int)tls_api,sockerr);
+    if(opened!=ESP_OK&&tls_api==0x8001)strlcpy(network_error,"域名解析失败，请检查路由器DNS后重试",sizeof(network_error));
+    else if(opened!=ESP_OK)snprintf(network_error,sizeof(network_error),"连接失败 %d / TLS %04X / 底层 %d / 网络 %d",(int)opened,(unsigned)abs(tls),(int)tls_api,sockerr);
     else if(!complete)strlcpy(network_error,"响应读取失败或内存不足",sizeof(network_error));
     else if(*status!=200)snprintf(network_error,sizeof(network_error),"服务返回 HTTP %d",*status);
     unlock();
     esp_http_client_close(h);esp_http_client_cleanup(h);netif_network_unlock();
-    cJSON *result=complete?cJSON_Parse(buf):NULL;free(buf);return result;
+    if(complete&&catalog&&secure->enabled&&!gallery_crypto_json(secure,buf,&off)){complete=false;*status=0;strlcpy(network_error,"加密响应验证失败，请更新图库服务器",sizeof(network_error));}
+    cJSON *result=complete?cJSON_Parse(buf):NULL;mbedtls_platform_zeroize(secure,sizeof(*secure));free(buf);return result;
 }
 /* Recreate and clean up every client before retrying; never retry HTTP 4xx. */
 static cJSON *https_json(const char *url,int *status){
@@ -176,19 +182,29 @@ static void refresh(const Config *c,unsigned g){
 static void worker(void *arg){(void)arg;unsigned scheduled=0,gallery_scheduled=0;int64_t gallery_next=0;for(;;){
     lock();Config c=cfg;unsigned g=generation;int action=job;job=0;char search[128];strlcpy(search,query,sizeof(search));bool on=c.enabled&&!hold;bool gon=gallery.enabled&&!hold;unsigned interval=gallery.interval;unlock();
     bool due=action==4||(on&&(g!=scheduled||esp_timer_get_time()>=next_at));bool gdue=action==6||(action!=7&&gon&&(g!=gallery_scheduled||esp_timer_get_time()>=gallery_next));lock();working=action||due||gdue;unlock();
-    if(action||due||gdue){power_activity();nas_manual_begin();
+    if(action||due||gdue){
+        /* DHCP/DNS arrive asynchronously after boot. Retain requests until STA
+         * is usable instead of displaying a misleading TLS error for one minute. */
+        if(!netif_sta_up()){
+            lock();if(action&&generation==g&&!job)job=action;working=false;
+            if(action==7)strlcpy(gallery_catalog_message,"等待Wi-Fi联网，连上后自动加载分类",sizeof(gallery_catalog_message));
+            unlock();if(action==7||gdue)gallery_note("等待Wi-Fi联网，连上后自动重试");else note("等待Wi-Fi联网，连上后自动重试");
+            power_activity();vTaskDelay(pdMS_TO_TICKS(500));continue;
+        }
+        power_activity();nas_manual_begin();
         /* Cancel the NAS transfer, wait for its network lock and task stack. */
         netif_network_lock();netif_network_unlock();vTaskDelay(pdMS_TO_TICKS(650));
         if(action==3){char *q=encode(search);if(q){char url[640];snprintf(url,sizeof(url),"https://geocoding-api.open-meteo.com/v1/search?name=%s&count=8&language=zh&format=json",q);free(q);int status;cJSON *j=https_json(url,&status);lock();cJSON_Delete(cities);cities=status==200?cJSON_Duplicate(cJSON_GetObjectItem(j,"results"),true):NULL;if(!cities)cities=cJSON_CreateArray();unlock();cJSON_Delete(j);if(status==200&&cJSON_GetArraySize(cities))note("请选择搜索结果中的城市");else if(status==200)note("未找到城市，请尝试完整名称或拼音");else net_note("城市搜索失败");}}
-        if(action==7){if(!calendar_clock_synced())calendar_sntp_run();char url[300];snprintf(url,sizeof(url),"%s/api/catalog",gallery.url);int status;cJSON *j=https_json(url,&status);const cJSON *items=cJSON_GetObjectItem(j,"categories");lock();cJSON_Delete(gallery_categories);gallery_categories=status==200&&cJSON_IsArray(items)?cJSON_Duplicate(items,true):NULL;gallery_calendar=gallery_categories&&cJSON_IsTrue(cJSON_GetObjectItem(j,"calendar"));gallery_multi=gallery_categories&&cJSON_IsTrue(cJSON_GetObjectItem(j,"multi_category"));if(gallery_calendar&&gallery.interval!=3600&&gallery.interval!=14400&&gallery.interval!=43200&&gallery.interval!=86400){gallery.interval=86400;gallery.random=false;gallery_save();}unlock();cJSON_Delete(j);gallery_http=status;if(gallery_categories)gallery_note("分类已加载，请选择分类");else if(status==401)gallery_note("授权失败（401）：检查Token、设备ID、有效期及撤销状态");else if(status==403)gallery_note("访问被拦截（403）：请检查Cloudflare访问规则");else if(!status){char text[160];snprintf(text,sizeof(text),"分类连接失败：%.120s",network_error);gallery_note(text);}else gallery_note("分类加载失败：网址需指向兼容图库接口");lock();strlcpy(gallery_catalog_message,gallery_message,sizeof(gallery_catalog_message));gallery_catalog_pending=job==7;unlock();}
+        if(action==7){if(!calendar_clock_synced())calendar_sntp_run();char url[300];snprintf(url,sizeof(url),"%s/api/catalog",gallery.url);int status;cJSON *j=https_json(url,&status);const cJSON *items=cJSON_GetObjectItem(j,"categories");lock();cJSON_Delete(gallery_categories);gallery_categories=status==200&&cJSON_IsArray(items)?cJSON_Duplicate(items,true):NULL;gallery_calendar=gallery_categories&&cJSON_IsTrue(cJSON_GetObjectItem(j,"calendar"));gallery_multi=gallery_categories&&cJSON_IsTrue(cJSON_GetObjectItem(j,"multi_category"));if(gallery_calendar&&gallery.interval!=900&&gallery.interval!=1800&&gallery.interval!=3600&&gallery.interval!=14400&&gallery.interval!=43200&&gallery.interval!=86400){gallery.interval=86400;gallery.random=false;gallery_save();}unlock();cJSON_Delete(j);gallery_http=status;if(gallery_categories)gallery_note("分类已加载，请选择分类");else if(status==401)gallery_note("授权失败（401）：检查Token、设备ID、有效期及撤销状态");else if(status==403)gallery_note("访问被拦截（403）：请检查Cloudflare访问规则");else if(!status){char text[160];snprintf(text,sizeof(text),"分类连接失败：%.120s",network_error);gallery_note(text);}else gallery_note("分类加载失败：网址需指向兼容图库接口");lock();strlcpy(gallery_catalog_message,gallery_message,sizeof(gallery_catalog_message));gallery_catalog_pending=job==7;unlock();}
         if(gdue){if(!calendar_clock_synced())calendar_sntp_run();lock();cfg.enabled=false;save_config();unlock();carousel_set_off();calendar_set_off();bool ok=gallery_run(g);gallery_scheduled=g;time_t wall=time(NULL);unsigned wait=ok?(wall>1700000000?interval-(unsigned)(wall%interval):interval):60;gallery_next=esp_timer_get_time()+(int64_t)wait*1000000;}
         if(action==5){note("正在获取天气");if(weather_fetch(&c))note("天气已获取，请核对版式后推送");}
         if(due){lock();one_shot=action==4;unlock();carousel_set_off();calendar_set_off();refresh(&c,g);lock();one_shot=false;unlock();scheduled=g;next_at=esp_timer_get_time()+900000000LL;}
         nas_manual_end(due||gdue);
+        lock();worker_stack_free=uxTaskGetStackHighWaterMark(NULL);unlock();
     }
     lock();working=false;bool idle=!cfg.enabled&&!gallery.enabled&&!job;if(idle)running=false;unlock();if(idle){power_activity();vTaskDelete(NULL);return;}vTaskDelay(pdMS_TO_TICKS(500));
 }}
-static void launch(void){lock();bool start=!running&&(job||cfg.enabled||gallery.enabled);if(start)running=true;unlock();if(start&&xTaskCreate(worker,"cloud_sync",8192,NULL,3,NULL)!=pdPASS){lock();running=false;job=0;unlock();note("内存不足，天气任务未启动，请暂停轮播后重试");}}
+static void launch(void){lock();bool start=!running&&(job||cfg.enabled||gallery.enabled);if(start)running=true;unlock();if(start&&xTaskCreate(worker,"cloud_sync",10240,NULL,3,NULL)!=pdPASS){lock();running=false;job=0;unlock();note("内存不足，天气任务未启动，请暂停轮播后重试");}}
 static cJSON *state(void){lock();cJSON *j=cJSON_CreateObject();cJSON_AddBoolToObject(j,"busy",working||job);cJSON_AddBoolToObject(j,"enabled",cfg.enabled);cJSON_AddNumberToObject(j,"mode",cfg.mode);cJSON_AddNumberToObject(j,"style",cfg.style);cJSON_AddNumberToObject(j,"accent",theme_accent);cJSON_AddNumberToObject(j,"background",theme_background);cJSON_AddStringToObject(j,"city",cfg.city);cJSON_AddNumberToObject(j,"latitude",cfg.lat);cJSON_AddNumberToObject(j,"longitude",cfg.lon);cJSON_AddStringToObject(j,"status",message);cJSON_AddStringToObject(j,"weather_time",weather_at);cJSON_AddStringToObject(j,"weather_city",weather_city);if(cities)cJSON_AddItemToObject(j,"cities",cJSON_Duplicate(cities,true));if(weather)cJSON_AddItemToObject(j,"weather",cJSON_Duplicate(weather,true));cJSON_AddNumberToObject(j,"last_sync_s",last_sync/1000000);cJSON_AddNumberToObject(j,"http_status",last_http);cJSON_AddNumberToObject(j,"tls_error",last_tls);cJSON_AddNumberToObject(j,"socket_error",last_socket);cJSON_AddNumberToObject(j,"tls_api_error",last_tls_api);cJSON_AddBoolToObject(j,"weather_cached",weather_cached);cJSON_AddBoolToObject(j,"weather_stale",weather_stale());cJSON_AddStringToObject(j,"weather_source","Open-Meteo");unlock();cJSON_AddBoolToObject(j,"font_ready",fontpack_ready());return j;}
 static esp_err_t api(httpd_req_t *r){power_activity();if(r->method==HTTP_POST){if(r->content_len>2048)return httpd_resp_send_err(r,HTTPD_400_BAD_REQUEST,"length");char *buf=calloc(1,r->content_len+1);if(!buf)return ESP_FAIL;size_t off=0;while(off<r->content_len){int n=httpd_req_recv(r,buf+off,r->content_len-off);if(n<=0){free(buf);return ESP_FAIL;}off+=n;}cJSON *j=cJSON_Parse(buf);free(buf);cJSON *epoch=cJSON_GetObjectItem(j,"epoch"),*zone=cJSON_GetObjectItem(j,"tz");if(cJSON_IsNumber(epoch)&&epoch->valuedouble>1700000000&&epoch->valuedouble<4102444800&&cJSON_IsNumber(zone)&&zone->valueint>=-840&&zone->valueint<=840){calendar_set_tz_minutes(zone->valueint);struct timeval tv={.tv_sec=(time_t)epoch->valuedouble+zone->valueint*60};settimeofday(&tv,NULL);}const char *action=str(j,"action");
         if(!strcmp(action,"configure")){lock();Config next=cfg;unlock();const char *city=str(j,"city");cJSON *enabled=cJSON_GetObjectItem(j,"enabled"),*tz=cJSON_GetObjectItem(j,"tz"),*lat=cJSON_GetObjectItem(j,"latitude"),*lon=cJSON_GetObjectItem(j,"longitude");bool valid=cJSON_IsBool(enabled)&&cJSON_IsNumber(tz)&&tz->valueint>=-840&&tz->valueint<=840&&cJSON_IsNumber(lat)&&lat->valuedouble>=-90&&lat->valuedouble<=90&&cJSON_IsNumber(lon)&&lon->valuedouble>=-180&&lon->valuedouble<=180&&strlen(city)<96&&city[0];

@@ -1,6 +1,7 @@
 """Execute cloud.c with synthetic HTTPS and hardware I/O; weather-only regression tests."""
 from pathlib import Path
 import subprocess,sys,tempfile,os
+from psa_host_support import options
 root=Path(__file__).resolve().parents[1]
 header=r'''
 #include <stdio.h>
@@ -33,7 +34,7 @@ typedef int SemaphoreHandle_t;typedef int nvs_handle_t;typedef int esp_err_t;
 #define HTTPD_500_INTERNAL_SERVER_ERROR 500
 static const char meteo_roots_pem[]="meteo-test-only",microsoft_roots_pem[]="microsoft-test-only",gallery_roots_pem[]="gallery-test-only";
 #define ESP_MAC_WIFI_STA 0
-static void esp_read_mac(uint8_t*m,int t){(void)t;memcpy(m,"\x3c\x0d\x0d\x60\x55\x90",6);}
+static void esp_read_mac(uint8_t*m,int t){(void)t;memcpy(m,"\xaa\xbb\xcc\xdd\xee\xff",6);}
 #define MALLOC_CAP_8BIT 1
 static unsigned esp_get_free_heap_size(void){return 80000;}static unsigned heap_caps_get_largest_free_block(int c){(void)c;return 64000;}
 static int created_tasks,deleted_tasks;static void vTaskDelete(void*p){(void)p;deleted_tasks++;}
@@ -49,7 +50,7 @@ static int nvs_open(const char*n,int mode,int*h){(void)n;(void)mode;*h=1;return 
 static void calendar_set_tz_minutes(int n){(void)n;}static void power_activity(void){}static int calendar_clock_synced(void){return 1;}static void calendar_sntp_run(void){}
 static int calendar_today(int*y,int*m,int*d,int*hh,int*mm,int*ss,int*wd){*y=2026;*m=11;*d=15;*hh=9;*mm=30;*ss=0;*wd=0;return 1;}
 static int calendar_set_off(void){return 0;}static int carousel_set_off(void){return 0;}static void nas_manual_begin(void){}static void nas_manual_end(bool b){(void)b;}
-static void netif_network_lock(void){}static void netif_network_unlock(void){}
+static bool wifi_online=true;static bool netif_sta_up(void){return wifi_online;}static unsigned uxTaskGetStackHighWaterMark(void*p){(void)p;return 8192;}static void netif_network_lock(void){}static void netif_network_unlock(void){}
 typedef struct{int w,h;} epd_profile_t;static const epd_profile_t *epd_profile(void){static epd_profile_t p={768,552};return &p;}
 static bool face_is_landscape;static void fontpack_landscape(bool b){face_is_landscape=b;}
 static bool fontpack_ready(void){return fonts;}static bool fontpack_begin(void){return fonts;}static bool fontpack_end(void){return true;}
@@ -130,7 +131,8 @@ int main(void){
 def run(zig):
  with tempfile.TemporaryDirectory() as folder:
   d=Path(folder);source=(root/'src/cloud.c').read_text(encoding='utf-8');source=source[source.index('typedef struct {uint32_t version;'):]
+  inc,libs=options(d)
   (d/'cloud_test.c').write_text(header+'\n'+source+'\n'+main,encoding='utf-8')
-  subprocess.run([zig,'cc','-std=c11','-O1','-fno-sanitize=all','-I'+str(root/'components/cjson'),'-I'+str(root/'src'),str(d/'cloud_test.c'),str(root/'components/cjson/cJSON.c'),'-o',str(d/'test.exe')],check=True)
+  subprocess.run([zig,'cc','-std=c11','-O1','-fno-sanitize=all',*inc,'-I'+str(root/'components/cjson'),'-I'+str(root/'src'),str(d/'cloud_test.c'),str(root/'components/cjson/cJSON.c'),*libs,'-o',str(d/'test.exe')],check=True)
   subprocess.run([str(d/'test.exe')],check=True,env=dict(os.environ,TZ='UTC'))
 if __name__=='__main__':run(sys.argv[1])
